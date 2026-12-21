@@ -562,7 +562,10 @@ function handleGitAdd(state, args) {
         "Pass file paths or '.' to 'git add'."
       );
     }
-    const filePath = normalizeFilePath(rawArg);
+    const trimmedArg = rawArg.trim();
+    const hadTrailingSlash = /[\\/]+$/.test(trimmedArg);
+    const pathCandidate = hadTrailingSlash ? trimmedArg.replace(/[\\/]+$/, "") : trimmedArg;
+    const filePath = normalizeFilePath(pathCandidate);
     if (!filePath) {
       return failResult(
         state,
@@ -571,8 +574,8 @@ function handleGitAdd(state, args) {
       );
     }
 
-    const inWork = Object.hasOwn(state.workingTree, filePath);
-    const inIndex = Object.hasOwn(state.index, filePath);
+    const inWork = !hadTrailingSlash && Object.hasOwn(state.workingTree, filePath);
+    const inIndex = !hadTrailingSlash && Object.hasOwn(state.index, filePath);
     const prefix = `${filePath}/`;
     const dirMatchesWork = Object.keys(state.workingTree).some((p) => p.startsWith(prefix));
     const dirMatchesIndex = Object.keys(state.index).some((p) => p.startsWith(prefix));
@@ -646,22 +649,28 @@ function handleGitStatus(state, args) {
   }
 
   const { staged, unstaged, untracked } = getRepoDiffSummary(state);
+  const untrackedDisplay =
+    untrackedMode === "no"
+      ? []
+      : untrackedMode === "all"
+        ? untracked
+        : collapseUntrackedDirectories(untracked, state.index);
 
   if (shortMode) {
     const stagedMap = new Map(staged.map((item) => [item.path, item.code]));
     const unstagedMap = new Map(unstaged.map((item) => [item.path, item.code]));
-    const untrackedSet = new Set(untrackedMode === "no" ? [] : untracked);
-    const allPaths = new Set([...stagedMap.keys(), ...unstagedMap.keys(), ...untrackedSet]);
+    const trackedPaths = new Set([...stagedMap.keys(), ...unstagedMap.keys()]);
     const shortLines = [];
-    for (const filePath of [...allPaths].sort()) {
-      if (untrackedSet.has(filePath)) {
-        shortLines.push(`?? ${filePath}`);
-      } else {
-        const x = stagedMap.get(filePath) ?? " ";
-        const y = unstagedMap.get(filePath) ?? " ";
-        shortLines.push(`${x}${y} ${filePath}`);
-      }
+
+    for (const filePath of [...trackedPaths].sort()) {
+      const x = stagedMap.get(filePath) ?? " ";
+      const y = unstagedMap.get(filePath) ?? " ";
+      shortLines.push(`${x}${y} ${filePath}`);
     }
+    for (const entry of untrackedDisplay) {
+      shortLines.push(`?? ${entry}`);
+    }
+
     return okResult(
       state,
       shortLines.join("\n"),
@@ -698,13 +707,6 @@ function handleGitStatus(state, args) {
       lines.push(`\t${formatStatusLabel(item.status)}${item.path}`);
     }
   }
-
-  const untrackedDisplay =
-    untrackedMode === "no"
-      ? []
-      : untrackedMode === "all"
-        ? untracked
-        : collapseUntrackedDirectories(untracked, state.index);
 
   if (untrackedDisplay.length > 0) {
     lines.push("");
@@ -748,7 +750,7 @@ function handleGitCommit(state, args) {
 
   let stageTracked = false;
   let allowEmpty = false;
-  let message = null;
+  const messages = [];
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
@@ -765,7 +767,7 @@ function handleGitCommit(state, args) {
           "Provide a commit message after '-am'."
         );
       }
-      message = args[i + 1];
+      messages.push(args[i + 1]);
       i += 1;
     } else if (arg === "-m" || arg === "--message") {
       if (i + 1 >= args.length) {
@@ -775,10 +777,10 @@ function handleGitCommit(state, args) {
           "Provide a commit message after '-m'."
         );
       }
-      message = args[i + 1];
+      messages.push(args[i + 1]);
       i += 1;
     } else if (arg.startsWith("--message=")) {
-      message = arg.slice("--message=".length);
+      messages.push(arg.slice("--message=".length));
     } else {
       return failResult(
         state,
@@ -788,7 +790,7 @@ function handleGitCommit(state, args) {
     }
   }
 
-  if (message === null) {
+  if (messages.length === 0) {
     return failResult(
       state,
       "error: commit requires a message via -m \"<message>\"",
@@ -796,7 +798,12 @@ function handleGitCommit(state, args) {
     );
   }
 
-  if (!message.trim()) {
+  const fullMessage = messages
+    .map((m) => m.trim())
+    .filter(Boolean)
+    .join("\n\n");
+
+  if (!fullMessage) {
     return failResult(
       state,
       "Aborting commit due to empty commit message.",
@@ -843,12 +850,12 @@ function handleGitCommit(state, args) {
   }
 
   const id = nextCommitId(state);
-  const trimmedMessage = message.trim();
+  const subject = fullMessage.split(/\r?\n/, 1)[0];
   const parents = headCommitId ? [headCommitId] : [];
 
   state.commits[id] = {
     id,
-    message: trimmedMessage,
+    message: fullMessage,
     parents,
     snapshot: cloneStringMap(state.index)
   };
@@ -864,7 +871,7 @@ function handleGitCommit(state, args) {
   const rootLabel = headCommitId ? "" : " (root-commit)";
   return okResult(
     state,
-    `[${location}${rootLabel} ${id}] ${trimmedMessage}`,
+    `[${location}${rootLabel} ${id}] ${subject}`,
     `Recorded commit ${id} from the staging index and advanced ${location}.`,
     true
   );
@@ -892,22 +899,22 @@ function handleGitLog(state, args) {
     } else if (arg === "--no-decorate") {
       decorate = false;
     } else if (arg === "-n" || arg === "--max-count") {
-      const parsed = Number.parseInt(args[i + 1] ?? "", 10);
-      if (!Number.isInteger(parsed) || parsed < 0) {
+      const rawCount = args[i + 1] ?? "";
+      if (!/^\d+$/.test(rawCount)) {
         return failResult(
           state,
-          `fatal: invalid count '${args[i + 1] ?? ""}'`,
+          `fatal: invalid count '${rawCount}'`,
           "Pass a non-negative integer after '-n'."
         );
       }
-      maxCount = parsed;
+      maxCount = Number(rawCount);
       i += 1;
     } else if (arg.startsWith("--max-count=")) {
-      const parsed = Number.parseInt(arg.slice("--max-count=".length), 10);
-      if (!Number.isInteger(parsed) || parsed < 0) {
+      const rawCount = arg.slice("--max-count=".length);
+      if (!/^\d+$/.test(rawCount)) {
         return failResult(state, `fatal: invalid count '${arg}'`, "Pass a non-negative integer.");
       }
-      maxCount = parsed;
+      maxCount = Number(rawCount);
     } else if (/^-\d+$/.test(arg)) {
       maxCount = Number.parseInt(arg.slice(1), 10);
     } else {
@@ -957,9 +964,14 @@ function handleGitLog(state, args) {
     }
     const deco = refs.length > 0 ? ` (${refs.join(", ")})` : "";
     if (oneline) {
-      blocks.push(`${commit.id}${deco} ${commit.message}`);
+      const subject = commit.message.split(/\r?\n/, 1)[0];
+      blocks.push(`${commit.id}${deco} ${subject}`);
     } else {
-      blocks.push(`commit ${commit.id}${deco}\n\n    ${commit.message}`);
+      const indentedBody = commit.message
+        .split(/\r?\n/)
+        .map((line) => `    ${line}`)
+        .join("\n");
+      blocks.push(`commit ${commit.id}${deco}\n\n${indentedBody}`);
     }
     current = commit.parents[0] ?? null;
   }
@@ -1154,14 +1166,20 @@ export function dispatchCommand(state, rawInput) {
 
   const nextState = cloneRepoState(baseState);
   const result = handler(nextState, args, tokens);
-  const recordedState = cloneRepoState(result.state);
-  if (result.ok) {
-    recordedState.history = [...recordedState.history, raw];
+  if (!result.ok) {
+    return failResult(
+      baseState,
+      typeof result.output === "string" ? result.output : "",
+      typeof result.explanation === "string" ? result.explanation : ""
+    );
   }
+
+  const recordedState = cloneRepoState(result.state);
+  recordedState.history = [...recordedState.history, raw];
 
   return {
     state: recordedState,
-    ok: Boolean(result.ok),
+    ok: true,
     output: typeof result.output === "string" ? result.output : "",
     explanation: typeof result.explanation === "string" ? result.explanation : "",
     changed: Boolean(result.changed)

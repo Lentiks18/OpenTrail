@@ -17,6 +17,10 @@ const FIXED_AUTHOR_NAME = "OpenTrail Test";
 const FIXED_AUTHOR_EMAIL = "test@opentrail.dev";
 const BASE_TIMESTAMP_MS = Date.UTC(2026, 0, 1, 0, 0, 0);
 
+function compareByteOrder(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /**
  * Conformance scenarios executed identically against both the pure-JS simulator
  * and real Git in an isolated temporary directory.
@@ -136,6 +140,122 @@ export const CONFORMANCE_SCENARIOS = [
       'git commit -m "Add todo list"',
       "git log --oneline"
     ]
+  },
+  {
+    name: "failed commands do not mutate working tree or index (touch a ../b, refused commit -am)",
+    steps: [
+      "git init",
+      { op: "write", path: "f.txt", content: "v1\n" },
+      "git add f.txt",
+      'git commit -m "one"',
+      "touch a ../b",
+      "git status -s",
+      { op: "write", path: "f.txt", content: "v2\n" },
+      "git add f.txt",
+      { op: "write", path: "f.txt", content: "v1\n" },
+      "git status -s",
+      'git commit -am "two"',
+      "git status -s"
+    ]
+  },
+  {
+    name: "multiple -m flags join paragraphs and git log indents every line",
+    steps: [
+      "git init",
+      { op: "write", path: "notes.md", content: "hello\n" },
+      "git add notes.md",
+      'git commit -m "first" -m "second"',
+      "git log",
+      "git log --oneline",
+      { op: "write", path: "notes.md", content: "world\n" },
+      'git commit -a --message="alpha" -m "beta" -m "gamma"',
+      "git log",
+      "git log --oneline"
+    ]
+  },
+  {
+    name: "git status -s matches -u modes and trailing slash in git add",
+    steps: [
+      "git init",
+      { op: "write", path: "README.md", content: "# Root\n" },
+      { op: "write", path: "docs/a", content: "doc a\n" },
+      "git status -s",
+      "git status -s -uall",
+      "git status -s -uno",
+      "git add missing/",
+      "git add docs/",
+      "git status -s",
+      'git commit -m "Add docs via trailing slash"'
+    ]
+  },
+  {
+    name: "staged deletion plus recreated file in git status -s and byte-order path sorting",
+    steps: [
+      "git init",
+      { op: "write", path: "README.md", content: "readme\n" },
+      { op: "write", path: "a", content: "1\n" },
+      { op: "write", path: "app.js", content: "app\n" },
+      "git add README.md a app.js",
+      'git commit -m "Initial files"',
+      { op: "delete", path: "a" },
+      "git add a",
+      { op: "write", path: "a", content: "2\n" },
+      { op: "write", path: "README.md", content: "readme v2\n" },
+      { op: "write", path: "app.js", content: "app v2\n" },
+      "git status -s",
+      "git status",
+      "git add README.md app.js",
+      "git status -s",
+      "git status"
+    ]
+  },
+  {
+    name: "git init invalid branch and option failures leave repo uninitialized",
+    steps: [
+      'git init -b "bad branch"',
+      "git init --initial-branch=",
+      "git init --badopt",
+      "git status",
+      "git init",
+      "git status -s"
+    ]
+  },
+  {
+    name: "add, commit, status, and log invalid flag/argument failures leave state intact",
+    steps: [
+      "git init",
+      { op: "write", path: "a.txt", content: "v1\n" },
+      "git add --badopt",
+      "git status -s",
+      "git add a.txt",
+      "git commit -m",
+      "git commit -am",
+      "git commit --badopt",
+      "git status -s",
+      'git commit -m "Commit a"',
+      "git status --badopt",
+      "git log -n abc",
+      "git log --max-count=abc",
+      "git log -n 1x",
+      "git log --badopt",
+      "git log --oneline"
+    ]
+  },
+  {
+    name: "sandbox helper invalid invocations leave workspace untouched",
+    steps: [
+      "git init",
+      "touch",
+      "touch docs/",
+      'echo "bad" > a b',
+      'echo "bad" > ../outside.txt',
+      'echo "bad" > docs/',
+      "git status -s",
+      "touch ok.txt",
+      "git add ok.txt",
+      'git commit -m "Only ok.txt"',
+      "git log --oneline"
+    ]
   }
 ];
 
@@ -183,10 +303,18 @@ function createGitEnvFactory(tmpRoot) {
     "utf8"
   );
 
+  const cleanBaseEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    const upper = key.toUpperCase();
+    if (!upper.startsWith("GIT_") || upper === "GIT_EXEC_PATH") {
+      cleanBaseEnv[key] = value;
+    }
+  }
+
   return (stepIndex) => {
     const isoDate = new Date(BASE_TIMESTAMP_MS + stepIndex * 1000).toISOString();
     return {
-      ...process.env,
+      ...cleanBaseEnv,
       GIT_CONFIG_NOSYSTEM: "1",
       GIT_CONFIG_GLOBAL: gitConfigPath,
       GIT_CEILING_DIRECTORIES: os.tmpdir(),
@@ -235,7 +363,7 @@ function readRealWorkingTree(repoDir) {
 
   function walk(currentDir, prefix) {
     const entries = fs.readdirSync(currentDir, { withFileTypes: true });
-    entries.sort((a, b) => a.name.localeCompare(b.name));
+    entries.sort((a, b) => compareByteOrder(a.name, b.name));
     for (const entry of entries) {
       if (entry.name === ".git") continue;
       const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
@@ -276,7 +404,7 @@ function readRealIndexSnapshot(repoDir, env) {
     index[filePath] = catRes.stdout;
   }
 
-  return Object.fromEntries(Object.entries(index).sort(([a], [b]) => a.localeCompare(b)));
+  return Object.fromEntries(Object.entries(index).sort(([a], [b]) => compareByteOrder(a, b)));
 }
 
 /**
@@ -312,9 +440,9 @@ function readRealDiffSummary(repoDir, env) {
     }
   }
 
-  staged.sort((a, b) => a.path.localeCompare(b.path));
-  unstaged.sort((a, b) => a.path.localeCompare(b.path));
-  untracked.sort();
+  staged.sort((a, b) => compareByteOrder(a.path, b.path));
+  unstaged.sort((a, b) => compareByteOrder(a.path, b.path));
+  untracked.sort(compareByteOrder);
 
   return { staged, unstaged, untracked };
 }
@@ -343,7 +471,7 @@ function readRealCommitSnapshot(repoDir, commitHash, env) {
     snapshot[filePath] = catRes.stdout;
   }
 
-  return Object.fromEntries(Object.entries(snapshot).sort(([a], [b]) => a.localeCompare(b)));
+  return Object.fromEntries(Object.entries(snapshot).sort(([a], [b]) => compareByteOrder(a, b)));
 }
 
 /**
@@ -382,7 +510,7 @@ function canonicalizeDag(dagInput) {
           sortKey: `${canonicalParents.join(",")}|${node.message}`
         };
       })
-      .sort((a, b) => a.sortKey.localeCompare(b.sortKey));
+      .sort((a, b) => compareByteOrder(a.sortKey, b.sortKey));
 
     assert.ok(ready.length > 0, "Cycle detected while canonicalizing commit DAG");
 
@@ -400,7 +528,7 @@ function canonicalizeDag(dagInput) {
   }
 
   const branches = {};
-  for (const name of Object.keys(dagInput.branches).sort()) {
+  for (const name of Object.keys(dagInput.branches).sort(compareByteOrder)) {
     const rawTarget = dagInput.branches[name];
     branches[name] = rawTarget ? idMap.get(rawTarget) ?? null : null;
   }
@@ -440,7 +568,7 @@ function readSimDag(simState) {
 }
 
 function readRealDag(repoDir, env) {
-  const initialized = fs.existsSync(path.join(repoDir, ".git"));
+  const initialized = fs.existsSync(path.join(repoDir, ".git", "HEAD"));
   if (!initialized) {
     return canonicalizeDag({
       initialized: false,
@@ -452,20 +580,20 @@ function readRealDag(repoDir, env) {
 
   const logRes = runRealGit(
     repoDir,
-    ["log", "--all", "--topo-order", "--reverse", "--format=%H%x00%P%x00%s"],
+    ["log", "--all", "--topo-order", "--reverse", "-z", "--format=%H%x1f%P%x1f%B"],
     env
   );
   assert.equal(logRes.exitCode, 0, `git log --all failed: ${logRes.stderr}`);
 
   const commits = [];
-  for (const line of logRes.stdout.split("\n")) {
-    if (!line.trim()) continue;
-    const [rawId, rawParents, message] = line.split("\0");
+  for (const record of logRes.stdout.split("\0")) {
+    if (!record) continue;
+    const [rawId, rawParents, rawMessage = ""] = record.split("\x1f");
     const parents = rawParents ? rawParents.split(" ").filter(Boolean) : [];
     commits.push({
       rawId,
       parents,
-      message: message ?? "",
+      message: rawMessage.replace(/\r?\n$/, ""),
       snapshot: readRealCommitSnapshot(repoDir, rawId, env)
     });
   }
@@ -586,7 +714,7 @@ function parseGitLogOutput(output, oneline, decorate) {
         assert.ok(match, `Could not parse --oneline --decorate log line: "${trimmed}"`);
         entries.push({ refs: match[1] ?? null, message: match[2] });
       } else {
-        const match = /^\S+\s+(?:\([^)]+\)\s+)?(.*)$/.exec(trimmed);
+        const match = /^\S+\s+(.*)$/.exec(trimmed);
         assert.ok(match, `Could not parse --oneline log line: "${trimmed}"`);
         entries.push({ message: match[1] });
       }
@@ -594,21 +722,32 @@ function parseGitLogOutput(output, oneline, decorate) {
     return entries;
   }
 
-  let currentRefs = null;
-  let expectingMessage = false;
+  let currentEntry = null;
   for (const rawLine of output.split("\n")) {
     const commitMatch = /^commit\s+\S+(?:\s+\(([^)]+)\))?$/.exec(rawLine.trim());
     if (commitMatch) {
-      currentRefs = commitMatch[1] ?? null;
-      expectingMessage = true;
+      if (currentEntry) {
+        entries.push({
+          message: currentEntry.lines.join("\n"),
+          ...(decorate ? { refs: currentEntry.refs } : {})
+        });
+      }
+      currentEntry = {
+        refs: commitMatch[1] ?? null,
+        lines: []
+      };
       continue;
     }
-    if (expectingMessage && rawLine.startsWith("    ")) {
-      const entry = { message: rawLine.slice(4) };
-      if (decorate) entry.refs = currentRefs;
-      entries.push(entry);
-      expectingMessage = false;
+    if (currentEntry && rawLine.startsWith("    ")) {
+      currentEntry.lines.push(rawLine.slice(4));
     }
+  }
+
+  if (currentEntry) {
+    entries.push({
+      message: currentEntry.lines.join("\n"),
+      ...(decorate ? { refs: currentEntry.refs } : {})
+    });
   }
 
   return entries;
@@ -618,6 +757,14 @@ function classifyErrorMeaning(text) {
   const lower = text.toLowerCase();
   if (lower.includes("not a git repository")) return "not-a-git-repo";
   if (lower.includes("does not have any commits yet")) return "no-commits-yet";
+  if (lower.includes("invalid initial branch name") || lower.includes("is not a valid branch name")) {
+    return "invalid-branch-name";
+  }
+  if (lower.includes("unknown option") || lower.includes("unsupported init argument") || lower.includes("unsupported option")) {
+    return "unknown-option";
+  }
+  if (lower.includes("unrecognized argument")) return "unrecognized-argument";
+  if (lower.includes("not an integer") || lower.includes("invalid count")) return "invalid-count";
   if (lower.includes("nothing specified, nothing added")) return "nothing-specified";
   if (lower.includes("did not match any files")) return "pathspec-unmatched";
   if (lower.includes("empty commit message")) return "empty-commit-message";
@@ -756,6 +903,27 @@ function applyWorkspaceOp(simState, repoDir, step) {
 }
 
 /**
+ * Checks independently whether a sandbox helper command (`touch`, `echo`) has valid paths.
+ * @param {Array<{ value: string, quoted: boolean }>} tokens
+ */
+function areSandboxHelperArgsValid(tokens) {
+  const cmd = tokens[0].value;
+  if (cmd === "touch") {
+    const args = tokens.slice(1);
+    return args.length > 0 && args.every((t) => Boolean(normalizeFilePath(t.value)));
+  }
+  if (cmd === "echo") {
+    const opIndex = tokens.findIndex(
+      (t, idx) => idx > 0 && !t.quoted && (t.value === ">" || t.value === ">>")
+    );
+    if (opIndex === -1) return true;
+    const targets = tokens.slice(opIndex + 1);
+    return targets.length === 1 && Boolean(normalizeFilePath(targets[0].value));
+  }
+  return true;
+}
+
+/**
  * Applies a sandbox helper command (`touch`, `echo`) to the real temporary directory
  * so non-OS-specific helpers execute identically on Windows, macOS, and Linux.
  */
@@ -827,8 +995,17 @@ export function runConformanceScenario(scenario) {
           const realRes = runRealGit(repoDir, gitArgs, env);
           compareGitCommandResult(ctx, gitArgs, simRes, realRes);
         } else {
-          assert.equal(simRes.ok, true, `Sandbox helper failed in simulator: ${simRes.output}`);
-          applySandboxHelperToRealDir(repoDir, parsed.tokens);
+          const expectedOk = areSandboxHelperArgsValid(parsed.tokens);
+          assertConformanceEqual(
+            ctx,
+            "sandboxHelperExitStatus",
+            simRes.ok,
+            expectedOk,
+            simRes.output
+          );
+          if (expectedOk) {
+            applySandboxHelperToRealDir(repoDir, parsed.tokens);
+          }
         }
       }
 
@@ -836,7 +1013,7 @@ export function runConformanceScenario(scenario) {
       assertConformanceEqual(ctx, "workingTree", simState.workingTree, readRealWorkingTree(repoDir));
 
       // 2. Initialization parity + Index (staged / unstaged state & staged contents) parity
-      const realInitialized = fs.existsSync(path.join(repoDir, ".git"));
+      const realInitialized = fs.existsSync(path.join(repoDir, ".git", "HEAD"));
       assertConformanceEqual(ctx, "initialized", simState.initialized, realInitialized);
       if (realInitialized) {
         assertConformanceEqual(ctx, "index", simState.index, readRealIndexSnapshot(repoDir, env));
@@ -867,6 +1044,67 @@ for (const scenario of CONFORMANCE_SCENARIOS) {
     runConformanceScenario(scenario);
   });
 }
+
+test("conformance harness strips inherited GIT_* repo-location overrides", () => {
+  const saved = {
+    GIT_DIR: process.env.GIT_DIR,
+    GIT_WORK_TREE: process.env.GIT_WORK_TREE,
+    GIT_INDEX_FILE: process.env.GIT_INDEX_FILE
+  };
+  process.env.GIT_DIR = path.join(os.tmpdir(), "nonexistent-git-dir");
+  process.env.GIT_WORK_TREE = path.join(os.tmpdir(), "nonexistent-work-tree");
+  process.env.GIT_INDEX_FILE = path.join(os.tmpdir(), "nonexistent-index-file");
+
+  try {
+    runConformanceScenario({
+      name: "isolated GIT_* environment",
+      steps: [
+        "git init",
+        { op: "write", path: "file.txt", content: "ok\n" },
+        "git add file.txt",
+        'git commit -m "Isolated commit"',
+        "git status -s",
+        "git log --oneline"
+      ]
+    });
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  }
+});
+
+test("simulator-only rejections fail cleanly without mutating repository state", () => {
+  const { state: base } = (() => {
+    let s = createRepoState();
+    for (const cmd of ["git init", 'echo "v1" > f.txt', "git add f.txt"]) {
+      s = dispatchCommand(s, cmd).state;
+    }
+    return { state: s };
+  })();
+
+  const rejectedCommands = [
+    "",
+    "   ",
+    "git",
+    "git push origin main",
+    "git status && ls",
+    'git commit -m "unterminated',
+    "git commit",
+    "git add . extra.txt"
+  ];
+
+  for (const cmd of rejectedCommands) {
+    const res = dispatchCommand(base, cmd);
+    assert.equal(res.ok, false, `Expected failure for "${cmd}"`);
+    assert.equal(res.changed, false, `Expected changed=false for "${cmd}"`);
+    assert.deepEqual(res.state, base, `Expected state to remain untouched for "${cmd}"`);
+  }
+});
 
 test("conformance failure reports a clear diagnostic message identifying scenario, step, and dimension", () => {
   assert.throws(
